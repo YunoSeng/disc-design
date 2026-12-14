@@ -1,0 +1,64 @@
+name: 规范发布说明
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要整理的已发布标签（如 v0.1.1）
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-notes-${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 统一标题、主题和使用入口
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          import json, os, re, subprocess
+          from urllib.parse import quote
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          owner, project = repo.split('/')
+          site = f'https://{owner.lower()}.github.io/{project}/'
+          api = f'repos/{repo}/releases'
+          tag = quote(os.environ['TAG'], safe='')
+          # 读取当前版本，避免用排队时的旧正文覆盖后续编辑。
+          release = json.loads(subprocess.check_output(['gh', 'api', f'{api}/tags/{tag}']))
+          if release['draft']:
+              raise SystemExit('跳过未发布的草稿')
+
+          version = release['tag_name']
+          name = f'Disc Design {version}'
+          guide = f'https://github.com/{repo}/blob/{quote(version, safe="")}/docs/usage.md'
+          links = f'[在线使用]({site}) · [体验示例]({site}?demo=1) · [使用指南]({guide})'
+
+          # 只替换开头独占一行的导航，保留其他 Markdown 和正文中的链接。
+          original = (release['body'] or '').replace('\r\n', '\n')
+          notes = re.sub(r'\A(?:\s*\[在线使用\]\([^)\n]+\) · \[体验示例\]\([^)\n]+\)'
+                         r'(?: · \[使用指南\]\([^)\n]+\))? *(?:\n|$))+', '', original).lstrip('\n')
+
+          # 可直接写「## 主题」，也兼容旧标题「Disc Design vX.Y.Z · 主题」。
+          title = (release['name'] or '').strip()
+          topic = title.removeprefix(name).removeprefix(version).strip(' ·-—:：')
+          if topic and topic != 'Disc Design' and f'## {topic}' not in notes.splitlines():
+              notes = f'## {topic}\n\n{notes}'
+          body = f'{links}\n\n{notes}'.rstrip('\n')
+          if release['name'] == name and original == body:
+              print('发布说明已符合格式')
+          else:
+              payload = json.dumps({'name': name, 'body': body})
+              subprocess.run(['gh', 'api', '--method', 'PATCH', f"{api}/{release['id']}",
+                              '--input', '-', '--silent'], input=payload, text=True, check=True)
+              print('已更新发布标题和正文')
