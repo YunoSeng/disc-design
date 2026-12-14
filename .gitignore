@@ -1,0 +1,16 @@
+# Keep private photos, sample artwork and experimental builds on this machine.
+/_local/
+/index-*.html
+/_check-*.png
+/微信图片*
+/*-burn.png
+/*-full.png
+
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.bak
+*.tmp
