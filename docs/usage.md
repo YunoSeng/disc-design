@@ -2,7 +2,7 @@
 
 [返回项目首页](../README.md) · [DiscImageStudio 桌面端](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)
 
-下载 `index.html` 后双击打开，或访问托管这个文件的静态站点。图片编辑和 PNG 合成都在本机浏览器完成。需要了解工具和快捷键时，点击页头的问号。
+打开[在线版](https://yunoseng.github.io/disc-design/)，或[下载离线版](https://github.com/YunoSeng/disc-design/releases/latest/download/index.html)后双击 `index.html`。两种方式都在本机浏览器完成图片编辑和 PNG 合成，草稿不会在两者之间自动同步。点击页头的问号可查看工具说明和快捷键。
 
 > 当前光盘规格在代码中固定为 **PHILIPS DVD+R 4.7 GB（实测）**。后续版本计划开放其他规格。请在桌面端选择匹配的预设。
 
