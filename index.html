@@ -2420,7 +2420,7 @@ Public License instead of this License.  But first, please read
       ]);
     }
 
-    function sameArtworkKey(left, right) {
+    function sameRenderKey(left, right) {
       return left.length === right?.length && left.every((value, index) => value === right[index]);
     }
 
@@ -2502,7 +2502,7 @@ Public License instead of this License.  But first, please read
     function seamProfile(seam, crop, layers, key) {
       const { points, width } = seam;
       const cached = seamProfiles.get(points);
-      if (cached?.width === width && sameArtworkKey(key, cached.key)) return cached.profile;
+      if (cached?.width === width && sameRenderKey(key, cached.key)) return cached.profile;
       const padding = Math.max(2, width);
       const bounds = pointBounds(points);
       const left = bounds.left - padding;
@@ -2643,7 +2643,7 @@ Public License instead of this License.  But first, please read
     // Reuse the four-level artwork during tilt and light changes.
     function updatePreviewArtwork(layers) {
       const key = [...artworkKey(layers), state.seams];
-      if (sameArtworkKey(key, previewArtworkKey)) return;
+      if (sameRenderKey(key, previewArtworkKey)) return;
       const size = PREVIEW_TEXTURE_SIZE;
       const center = size / 2;
       previewContext.clearRect(0, 0, size, size);
@@ -2896,8 +2896,29 @@ Public License instead of this License.  But first, please read
       ctx.restore();
     }
 
-    // Only the empty editor uses this optical surface. Artwork, preview and PNGs use their own backgrounds.
-    function drawBlankDisc(ctx, view, radius, outer, inner) {
+    // Cache only the design surface. Moving artwork does not change the disc or its grooves.
+    const designSurface = document.createElement("canvas");
+    let designSurfaceKey;
+    function updateDesignSurface(view, width, height) {
+      const key = [stage.width, stage.height, width, height, view.x, view.y, view.factor];
+      if (sameRenderKey(key, designSurfaceKey)) return;
+      designSurfaceKey = key;
+      if (designSurface.width !== stage.width) designSurface.width = stage.width;
+      if (designSurface.height !== stage.height) designSurface.height = stage.height;
+      const ctx = designSurface.getContext("2d");
+      ctx.setTransform(stage.width / width, 0, 0, stage.height / height, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      const radius = DISC_RADIUS * view.factor;
+      const outer = DISC_PRESET.outerRadius * view.factor;
+      const inner = DISC_PRESET.innerRadius * view.factor;
+      ctx.beginPath();
+      circle(ctx, view, radius);
+      ctx.fillStyle = discColors.body;
+      ctx.fill();
+      ctx.beginPath();
+      circle(ctx, view, HUB_RADIUS * view.factor);
+      ctx.fillStyle = discColors.backdrop;
+      ctx.fill();
       ctx.save();
       ctx.translate(view.x, view.y);
       const arc = (r, color, width) => {
@@ -2930,6 +2951,13 @@ Public License instead of this License.  But first, please read
       arc(inner * .94, "#7d8acf4d", 1);
       arc(inner * .76, "#7d8acf4d", 1);
       ctx.restore();
+
+      ctx.beginPath();
+      ctx.rect(0, 0, width, height);
+      circle(ctx, view, outer);
+      circle(ctx, view, inner);
+      ctx.fillStyle = "#05081738";
+      ctx.fill("evenodd");
     }
 
     function render() {
@@ -2946,19 +2974,16 @@ Public License instead of this License.  But first, please read
 
       const view = getView(width, height);
       const layers = layerDrag?.order ?? state.layers;
-      const blank = !emptyAction.hidden;
-      if (!blank) {
+      if (state.view === "preview") {
         context.fillStyle = discColors.backdrop;
         context.fillRect(0, 0, width, height);
-      }
-      if (state.view === "preview") {
         context.fillStyle = discColors.mask;
         context.fillRect(0, 0, width, height);
         updatePreviewArtwork(layers);
         drawReflectiveDisc(context, view);
         return;
       }
-      if (blank) {
+      if (!emptyAction.hidden) {
         const halfWidth = emptyAction.offsetWidth / 2 + 8;
         const halfHeight = emptyAction.offsetHeight / 2 + 8;
         emptyAction.style.left = clamp(view.x, halfWidth, width - halfWidth) + "px";
@@ -2967,16 +2992,7 @@ Public License instead of this License.  But first, please read
       const inner = DISC_PRESET.innerRadius * view.factor;
       const outer = DISC_PRESET.outerRadius * view.factor;
       const discRadius = DISC_RADIUS * view.factor;
-      context.beginPath();
-      circle(context, view, discRadius);
-      context.fillStyle = discColors.body;
-      context.fill();
-      context.beginPath();
-      circle(context, view, HUB_RADIUS * view.factor);
-      context.fillStyle = discColors.backdrop;
-      context.fill();
-
-      if (blank) drawBlankDisc(context, view, discRadius, outer, inner);
+      updateDesignSurface(view, width, height);
       const seams = visibleSeams();
       if (seams.length) {
         if (designArtwork.width !== pixelWidth) designArtwork.width = pixelWidth;
@@ -2998,24 +3014,33 @@ Public License instead of this License.  But first, please read
         context.restore();
       }
 
-      if (!blank) {
+      // Keep the overflow gray and the hub dim without painting over transparent pixels.
+      if (layers.length || inkDraft) {
         context.save();
         context.beginPath();
         context.rect(0, 0, width, height);
-        // Apply the same grayscale from the writable edge through the visible overflow.
         circle(context, view, outer);
-        context.globalCompositeOperation = "saturation";
-        context.fillStyle = "#808080";
+        context.clip("evenodd");
+        context.globalCompositeOperation = "copy";
+        context.filter = "grayscale(1)";
+        context.drawImage(stage, 0, 0, width, height);
+        context.restore();
+
+        context.save();
+        context.globalCompositeOperation = "source-atop";
+        context.beginPath();
+        context.rect(0, 0, width, height);
+        circle(context, view, outer);
+        circle(context, view, inner);
+        context.fillStyle = discColors.mask;
         context.fill("evenodd");
         context.restore();
       }
-
-      context.beginPath();
-      context.rect(0, 0, width, height);
-      circle(context, view, outer);
-      circle(context, view, inner);
-      context.fillStyle = blank ? "#05081738" : discColors.mask;
-      context.fill("evenodd");
+      // The display-only surface sits behind the finished artwork, outside all edit masks.
+      context.save();
+      context.globalCompositeOperation = "destination-over";
+      context.drawImage(designSurface, 0, 0, width, height);
+      context.restore();
 
       context.strokeStyle = discColors.guide;
       context.lineWidth = 1;
@@ -3025,7 +3050,7 @@ Public License instead of this License.  But first, please read
       context.beginPath();
       circle(context, view, outer);
       circle(context, view, inner);
-      context.strokeStyle = blank ? "#d6e5ffd6" : "#9ebfffbb";
+      context.strokeStyle = "#d6e5ffd6";
       context.setLineDash([4, 5]);
       context.stroke();
       context.setLineDash([]);
@@ -5795,8 +5820,7 @@ Public License instead of this License.  But first, please read
       sample.width = sample.height = 480;
       const ctx = sample.getContext("2d");
       const center = { x: 240, y: 240 };
-      ctx.fillStyle = discColors.body;
-      ctx.fillRect(0, 0, 480, 480);
+      // Transparent spaces between the sample rings show the same surface as a new design.
       for (let ring = 0; ring < 27; ring++) {
         const radius = 117 + ring * 4.5;
         ctx.beginPath();
