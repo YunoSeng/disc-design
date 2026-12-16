@@ -7,6 +7,7 @@
   Copyright (c) 2026 YunoSeng and Disc Design contributors
   Adapted 2026-12-14 as a standalone web editor with touch controls, local
   drafts, flashlight simulation and two transparent PNG export modes.
+  Updated 2026-12-17 to evaluate magic wand selections at source resolution.
   SPDX-License-Identifier: GPL-3.0-or-later
   Distributed without warranty. The full license is included in the Help dialog.
 -->
@@ -1759,8 +1760,7 @@ Public License instead of this License.  But first, please read
     const wandTools = el("wand-tools");
     const wandTolerance = el("wand-tolerance");
     const wandConnected = el("wand-connected");
-    const wandSamples = new WeakMap();
-    const cutoutCache = new WeakMap();
+    const cutoutCache = new Map();
 
     function captureEdit() {
       return {
@@ -2961,6 +2961,12 @@ Public License instead of this License.  But first, please read
     }
 
     function render() {
+      // Undo history keeps removed layers alive, but not their full-size masks.
+      for (const [layer, { canvas }] of cutoutCache) {
+        if (layer.visible && state.layers.includes(layer) && (layer.cutout || wandDraft?.layer === layer)) continue;
+        canvas.width = canvas.height = 1;
+        cutoutCache.delete(layer);
+      }
       const width = stage.clientWidth;
       const height = stage.clientHeight;
       if (width <= 0 || height <= 0) return;
@@ -4192,93 +4198,134 @@ Public License instead of this License.  But first, please read
       pushHistory(editHistory, before);
     });
 
-    function wandSample(layer) {
-      let sample = wandSamples.get(layer);
-      if (sample) return sample;
-      const { naturalWidth, naturalHeight } = layer.image;
-      const scale = Math.min(1, 2048 / Math.max(naturalWidth, naturalHeight));
-      const canvas = document.createElement("canvas");
-      const width = canvas.width = Math.max(1, Math.round(naturalWidth * scale));
-      const height = canvas.height = Math.max(1, Math.round(naturalHeight * scale));
-      const ctx = canvas.getContext("2d");
+    function legacyWandIndex(seed, image) {
+      // Up to v0.1.1 the seed was an index into a nearest-neighbour thumbnail.
+      // Recover the sampled pixel, including the lower-index tie at an exact boundary.
+      const { naturalWidth: width, naturalHeight: height } = image;
+      const scale = Math.min(1, 2048 / Math.max(width, height));
+      const cols = Math.max(1, Math.round(width * scale));
+      const rows = Math.max(1, Math.round(height * scale));
+      const x = Math.ceil((seed % cols + .5) * width / cols) - 1;
+      const y = Math.ceil((Math.floor(seed / cols) + .5) * height / rows) - 1;
+      return y * width + x;
+    }
+
+    const hitPixel = document.createElement("canvas");
+    hitPixel.width = hitPixel.height = 1;
+    const hitContext = hitPixel.getContext("2d", { willReadFrequently: true });
+
+    function imagePixel(image, seed) {
+      const x = seed % image.naturalWidth;
+      const y = Math.floor(seed / image.naturalWidth);
+      hitContext.clearRect(0, 0, 1, 1);
+      hitContext.drawImage(image, x, y, 1, 1, 0, 0, 1, 1);
+      return hitContext.getImageData(0, 0, 1, 1).data;
+    }
+
+    // Queue one point per adjacent run. Only horizontal/vertical neighbors connect.
+    // Bit 0 is the union of all selections, bit 1 marks unvisited matches for this color.
+    function fillWandRegion(flags, width, seed) {
+      const stack = [seed];
+      while (stack.length) {
+        let index = stack.pop();
+        if (!(flags[index] & 2)) continue;
+        const row = index - index % width;
+        while (index > row && (flags[index - 1] & 2)) index--;
+        let above = false, below = false;
+        for (; index < row + width && (flags[index] & 2); index++) {
+          flags[index] = 1;
+          const up = index >= width && (flags[index - width] & 2);
+          const down = index + width < flags.length && (flags[index + width] & 2);
+          if (up && !above) stack.push(index - width);
+          if (down && !below) stack.push(index + width);
+          above = up;
+          below = down;
+        }
+      }
+    }
+
+    function wandColors(image, { seeds, native }) {
+      // Multiple clicks on the same color only need one pass over the image.
+      const colors = new Map();
+      for (const saved of seeds) {
+        const seed = native ? saved : legacyWandIndex(saved, image);
+        const [red, green, blue, alpha] = imagePixel(image, seed);
+        if (!alpha) continue;
+        const key = (red << 16) | (green << 8) | blue;
+        if (!colors.has(key)) colors.set(key, { red, green, blue, points: [] });
+        colors.get(key).points.push(seed);
+      }
+      return colors.values();
+    }
+
+    function wandSelection(image, cutout) {
+      const { naturalWidth: width, naturalHeight: height } = image;
+      const flags = new Uint8Array(width * height);
+      // Limit each RGBA read to 4 MiB. Neighbors across strip boundaries stay connected.
+      const strip = document.createElement("canvas");
+      strip.width = width;
+      strip.height = Math.min(height, Math.max(1, Math.floor(1024 * 1024 / width)));
+      const ctx = strip.getContext("2d", { willReadFrequently: true });
+      ctx.globalCompositeOperation = "copy";
       ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(layer.image, 0, 0, width, height);
-      sample = { width, height, pixels: ctx.getImageData(0, 0, width, height).data };
-      wandSamples.set(layer, sample);
-      return sample;
+      for (const step of cutout) {
+        const { tolerance, connected } = step;
+        const threshold = 3 * (tolerance * 255 / 100) ** 2;
+        const matchFlag = connected ? 2 : 1;
+        for (const { red, green, blue, points } of wandColors(image, step)) {
+          for (let y = 0; y < height; y += strip.height) {
+            const rows = Math.min(strip.height, height - y);
+            ctx.drawImage(image, 0, y, width, rows, 0, 0, width, rows);
+            const pixels = ctx.getImageData(0, 0, width, rows).data;
+            for (let i = 0, p = y * width; i < pixels.length; i += 4, p++) {
+              const match = pixels[i + 3] > 0 && (pixels[i] - red) ** 2 +
+                (pixels[i + 1] - green) ** 2 + (pixels[i + 2] - blue) ** 2 <= threshold;
+              flags[p] = (flags[p] & 1) | (match ? matchFlag : 0);
+            }
+          }
+          if (connected) for (const point of points) fillWandRegion(flags, width, point);
+        }
+      }
+      const band = ctx.createImageData(width, strip.height);
+      strip.width = strip.height = 1;
+      return { flags, band };
     }
 
     function cutoutMask(layer, cutout) {
       const cached = cutoutCache.get(layer);
       if (cached?.cutout === cutout) return cached.canvas;
-      const { width, height, pixels } = wandSample(layer);
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      const mask = ctx.createImageData(width, height);
-      const total = width * height;
-      let visited;
-      let queue;
-      for (const { seeds, tolerance, connected } of cutout) {
-        const threshold = 3 * (tolerance * 255 / 100) ** 2;
-        for (const seed of seeds) {
-          const source = seed * 4;
-          const red = pixels[source], green = pixels[source + 1], blue = pixels[source + 2];
-          const matches = (index) => {
-            const offset = index * 4;
-            return pixels[offset + 3] > 0 &&
-              (pixels[offset] - red) ** 2 + (pixels[offset + 1] - green) ** 2 + (pixels[offset + 2] - blue) ** 2 <= threshold;
-          };
-          if (!connected) {
-            for (let index = 0; index < total; index++) {
-              if (matches(index)) mask.data[index * 4 + 3] = 255;
-            }
-            continue;
-          }
-          visited ??= new Uint8Array(total);
-          queue ??= new Uint32Array(total);
-          visited.fill(0);
-          let end = 0;
-          const visit = (index) => {
-            if (visited[index]) return;
-            visited[index] = 1;
-            if (matches(index)) queue[end++] = index;
-          };
-          visit(seed);
-          for (let start = 0; start < end; start++) {
-            const index = queue[start];
-            const x = index % width;
-            mask.data[index * 4 + 3] = 255;
-            if (x > 0) visit(index - 1);
-            if (x < width - 1) visit(index + 1);
-            if (index >= width) visit(index - width);
-            if (index < total - width) visit(index + width);
-          }
-        }
+      const { naturalWidth: width, naturalHeight: height } = layer.image;
+      const { flags, band } = wandSelection(layer.image, cutout);
+      const canvas = cached?.canvas ?? document.createElement("canvas");
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      const mask = canvas.getContext("2d", { willReadFrequently: true });
+      for (let y = 0; y < height; y += band.height) {
+        const count = Math.min(band.height, height - y) * width;
+        for (let i = 0; i < count; i++) band.data[i * 4 + 3] = (flags[y * width + i] & 1) * 255;
+        mask.putImageData(band, 0, y);
       }
-      ctx.putImageData(mask, 0, 0);
-      cutoutCache.set(layer, { cutout, canvas, data: mask.data });
+      cutoutCache.set(layer, { cutout, canvas });
       return canvas;
     }
 
-    function maskIndex(sample, point) {
-      const x = Math.min(sample.width - 1, Math.floor(point.x * sample.width));
-      const y = Math.min(sample.height - 1, Math.floor(point.y * sample.height));
-      return y * sample.width + x;
+    function maskIndex(image, point) {
+      const x = Math.min(image.naturalWidth - 1, Math.floor(point.x * image.naturalWidth));
+      const y = Math.min(image.naturalHeight - 1, Math.floor(point.y * image.naturalHeight));
+      return y * image.naturalWidth + x;
     }
 
-    function refreshWand() {
+    function refreshWand(deferRender = false) {
       const { base, seeds } = wandDraft;
       const tolerance = wandTolerance.valueAsNumber;
       el("wand-value").value = tolerance;
       wandDraft.cutout = seeds.length
-        ? [...(base ?? []), { seeds: [...seeds], tolerance, connected: wandConnected.checked }]
+        ? [...(base ?? []), { seeds: [...seeds], tolerance, connected: wandConnected.checked, native: true }]
         : base;
       el("wand-back").disabled = !seeds.length;
       el("wand-reset").disabled = !wandDraft.cutout;
       el("wand-apply").disabled = wandDraft.cutout === wandDraft.layer.cutout;
-      invalidate();
+      if (!deferRender) invalidate();
     }
 
     function pickWand(point) {
@@ -4286,9 +4333,8 @@ Public License instead of this License.  But first, please read
       const local = imagePoint(layer, point);
       if (local.x < 0 || local.x > 1 || local.y < 0 || local.y > 1) return;
       if (layer.crop && !containsPoint(layer.crop.points, local)) return;
-      const sample = wandSample(layer);
-      const seed = maskIndex(sample, local);
-      if (sample.pixels[seed * 4 + 3] === 0 || seeds.includes(seed)) return;
+      const seed = maskIndex(layer.image, local);
+      if (!imagePixel(layer.image, seed)[3] || seeds.includes(seed)) return;
       seeds.push(seed);
       refreshWand();
     }
@@ -4307,8 +4353,9 @@ Public License instead of this License.  But first, please read
       if (shapeDraft) closeShape();
       if (state.view !== "design") el("design").click();
       try {
-        wandSample(layer);
+        imagePixel(layer.image, 0);
       } catch {
+        hitPixel.width = 1;
         notify("无法读取图片像素，请尝试转为 PNG 后重新导入。");
         return;
       }
@@ -4316,7 +4363,13 @@ Public License instead of this License.  But first, please read
       refreshWand();
       showCanvasTool(wandTools, [el("open-wand")], narrowLayout.matches ? wandTools : stageFrame);
     });
-    wandTolerance.addEventListener("input", () => { if (wandDraft) refreshWand(); });
+    wandTolerance.addEventListener("input", () => {
+      if (!wandDraft) return;
+      const { image } = wandDraft.layer;
+      // Keep the value and Apply action current while dragging a large image's slider.
+      refreshWand(image.naturalWidth * image.naturalHeight > 4 * 1024 * 1024);
+    });
+    wandTolerance.addEventListener("change", () => { if (wandDraft) invalidate(); });
     wandConnected.addEventListener("change", () => { if (wandDraft) refreshWand(); });
     el("wand-back").addEventListener("click", () => {
       wandDraft.seeds.pop();
@@ -5287,20 +5340,13 @@ Public License instead of this License.  But first, please read
       };
     }
 
-    const hitPixel = document.createElement("canvas");
-    hitPixel.width = hitPixel.height = 1;
-    const hitContext = hitPixel.getContext("2d", { willReadFrequently: true });
     const unreadableImages = new WeakSet();
 
     function hasImagePixel(layer, point) {
       const { image } = layer;
       if (layer.file?.type === "image/jpeg" || unreadableImages.has(image)) return true;
-      const x = Math.min(image.naturalWidth - 1, Math.floor(point.x * image.naturalWidth));
-      const y = Math.min(image.naturalHeight - 1, Math.floor(point.y * image.naturalHeight));
       try {
-        hitContext.clearRect(0, 0, 1, 1);
-        hitContext.drawImage(image, x, y, 1, 1, 0, 0, 1, 1);
-        return hitContext.getImageData(0, 0, 1, 1).data[3] > 0;
+        return imagePixel(image, maskIndex(image, point))[3] > 0;
       } catch (error) {
         if (error.name !== "SecurityError") throw error;
         unreadableImages.add(image);
@@ -5338,9 +5384,9 @@ Public License instead of this License.  But first, please read
         if (layer.shapeCutouts?.some(({ shape, keep }) => containsShape(shape, point) !== keep)) return false;
         if (!hasImagePixel(layer, point)) return false;
         if (!layer.cutout) return true;
-        cutoutMask(layer, layer.cutout);
-        const sample = wandSample(layer);
-        return cutoutCache.get(layer).data[maskIndex(sample, point) * 4 + 3] < 255;
+        const mask = cutoutMask(layer, layer.cutout);
+        const index = maskIndex(layer.image, point);
+        return mask.getContext("2d").getImageData(index % mask.width, Math.floor(index / mask.width), 1, 1).data[3] < 255;
       });
     }
 
